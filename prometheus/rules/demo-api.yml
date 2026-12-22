@@ -1,0 +1,55 @@
+groups:
+  - name: demo-api.recording
+    rules:
+      - record: job:http_requests:rate2m
+        expr: sum by (job) (rate(http_requests_total[2m]))
+
+      - record: job:http_5xx_ratio:rate2m
+        expr: |
+          sum by (job) (rate(http_requests_total{code=~"5.."}[2m]))
+            /
+          sum by (job) (rate(http_requests_total[2m]))
+
+  - name: demo-api.alerts
+    rules:
+      - alert: DemoApiDown
+        expr: up{job="demo-api"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "demo-api target {{ $labels.instance }} is down"
+          runbook: "Check the container: docker compose logs demo-api"
+
+      - alert: HighErrorRate
+        expr: job:http_5xx_ratio:rate2m{job="demo-api"} > 0.05
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "demo-api 5xx error rate is above 5%"
+          runbook: "Check upstream vendor health and recent deploys"
+
+      - alert: ClientErrorSpike
+        expr: |
+          sum by (job) (rate(http_requests_total{job="demo-api",code=~"4.."}[5m]))
+            /
+          sum by (job) (rate(http_requests_total{job="demo-api"}[5m])) > 0.20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "demo-api 4xx rate is above 20%"
+          runbook: "Look for a bad client release or a contract change"
+
+      - alert: HighLatencyP95
+        expr: |
+          histogram_quantile(0.95,
+            sum by (job, le) (rate(http_request_duration_seconds_bucket{job="demo-api"}[5m]))
+          ) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "demo-api p95 latency is above 500ms"
+          runbook: "Check the latency panel in Grafana and slow upstream calls"
