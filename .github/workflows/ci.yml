@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  PROM_IMAGE: prom/prometheus:v2.55.1
+  AM_IMAGE: prom/alertmanager:v0.27.0
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pytest ruff
+      - run: ruff check .
+      - run: pytest -q
+      - name: Dashboard JSON is valid
+        run: python -m json.tool grafana/dashboards/demo-api-overview.json > /dev/null
+
+  validate-config:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: promtool check config and rules
+        run: |
+          docker run --rm -v "$PWD/prometheus:/etc/prometheus" --entrypoint promtool "$PROM_IMAGE" \
+            check config /etc/prometheus/prometheus.yml
+
+      - name: promtool unit-test alert rules
+        run: |
+          docker run --rm -v "$PWD/prometheus:/etc/prometheus" -w /etc/prometheus/tests --entrypoint promtool "$PROM_IMAGE" \
+            test rules demo-api_test.yml
+
+      - name: amtool check config
+        run: |
+          docker run --rm -v "$PWD/alertmanager:/etc/alertmanager" --entrypoint amtool "$AM_IMAGE" \
+            check-config /etc/alertmanager/alertmanager.yml
+
+      - name: docker compose config
+        run: docker compose config --quiet
+
+  end-to-end:
+    needs: [test, validate-config]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start the stack
+        run: docker compose up -d --build --wait --wait-timeout 120
+
+      - name: Prometheus is scraping demo-api
+        run: |
+          for i in $(seq 1 30); do
+            up=$(curl -fsS 'http://localhost:9090/api/v1/query?query=up%7Bjob%3D%22demo-api%22%7D' | python3 -c 'import json,sys; r=json.load(sys.stdin)["data"]["result"]; print(r[0]["value"][1] if r else "")')
+            [ "$up" = "1" ] && echo "demo-api target is up" && exit 0
+            sleep 5
+          done
+          echo "demo-api target never came up"; exit 1
+
+      - name: Grafana has the datasource and dashboard
+        run: |
+          curl -fsS -u admin:change-me http://localhost:3000/api/datasources/uid/prometheus | grep -q '"type":"prometheus"'
+          curl -fsS -u admin:change-me 'http://localhost:3000/api/search?query=demo-api' | grep -q demo-api-overview
+
+      - name: Inject failures and wait for the alert to reach the webhook
+        run: |
+          curl -fsS 'http://localhost:8000/admin/chaos?error_rate=0.5'
+          echo
+          for i in $(seq 1 72); do
+            if curl -fsS http://localhost:9000/received | grep -q HighErrorRate; then
+              echo "HighErrorRate delivered to the webhook after ~$((i * 5))s"
+              curl -fsS http://localhost:9000/received
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Alert was not delivered in time"; exit 1
+
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs --tail=80
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v
