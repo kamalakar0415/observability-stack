@@ -1,0 +1,30 @@
+route:
+  receiver: warnings
+  group_by: [alertname, job]
+  group_wait: 10s
+  group_interval: 1m
+  repeat_interval: 4h
+  routes:
+    - matchers: ['severity="critical"']
+      receiver: critical
+      group_wait: 5s
+      repeat_interval: 1h
+
+receivers:
+  # Both go to the webhook receiver, which logs each alert and can forward it
+  # to Slack or Teams. In production these would be PagerDuty and a chat channel.
+  - name: critical
+    webhook_configs:
+      - url: http://webhook-receiver:9000/alerts?channel=critical
+        send_resolved: true
+
+  - name: warnings
+    webhook_configs:
+      - url: http://webhook-receiver:9000/alerts?channel=warnings
+        send_resolved: true
+
+# While a critical alert is firing for a job, hold back that job's warnings.
+inhibit_rules:
+  - source_matchers: ['severity="critical"']
+    target_matchers: ['severity="warning"']
+    equal: [job]
