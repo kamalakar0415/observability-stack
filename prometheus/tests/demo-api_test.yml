@@ -1,0 +1,78 @@
+# Unit tests for the alert rules: promtool test rules prometheus/tests/demo-api_test.yml
+rule_files:
+  - ../rules/demo-api.yml
+
+evaluation_interval: 1m
+
+tests:
+  - name: target down fires after one minute
+    interval: 1m
+    input_series:
+      - series: 'up{job="demo-api", instance="demo-api:8000"}'
+        values: "1 1 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: DemoApiDown
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: DemoApiDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: demo-api
+              instance: "demo-api:8000"
+            exp_annotations:
+              summary: "demo-api target demo-api:8000 is down"
+              runbook: "Check the container: docker compose logs demo-api"
+
+  - name: 5xx above 5% fires, healthy traffic does not
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="demo-api", route="/api/orders", code="200"}'
+        values: "0+100x10"
+      - series: 'http_requests_total{job="demo-api", route="/api/orders", code="500"}'
+        values: "0+10x10"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: HighErrorRate
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: demo-api
+            exp_annotations:
+              summary: "demo-api 5xx error rate is above 5%"
+              runbook: "Check upstream vendor health and recent deploys"
+
+  - name: low error rate stays quiet
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="demo-api", route="/api/orders", code="200"}'
+        values: "0+100x10"
+      - series: 'http_requests_total{job="demo-api", route="/api/orders", code="500"}'
+        values: "0+1x10"
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: HighErrorRate
+        exp_alerts: []
+
+  - name: p95 latency above 500ms fires
+    interval: 1m
+    input_series:
+      - series: 'http_request_duration_seconds_bucket{job="demo-api", route="/api/orders", le="0.1"}'
+        values: "0+10x15"
+      - series: 'http_request_duration_seconds_bucket{job="demo-api", route="/api/orders", le="0.5"}'
+        values: "0+20x15"
+      - series: 'http_request_duration_seconds_bucket{job="demo-api", route="/api/orders", le="1"}'
+        values: "0+100x15"
+      - series: 'http_request_duration_seconds_bucket{job="demo-api", route="/api/orders", le="+Inf"}'
+        values: "0+100x15"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: HighLatencyP95
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: demo-api
+            exp_annotations:
+              summary: "demo-api p95 latency is above 500ms"
+              runbook: "Check the latency panel in Grafana and slow upstream calls"
